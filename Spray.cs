@@ -6,88 +6,180 @@ using Object = UnityEngine.Object;
 
 namespace PeakGraffiti;
 
-internal sealed class Spray : IDisposable
+// Once fading starts, neither another eviction nor a config change restarts it.
+internal sealed class SprayLifetime
 {
-    private readonly GameObject root;
-    private readonly Mesh mesh;
-    private readonly Material material;
-    internal readonly Media Media;
-    internal bool Alive => root;
+    private readonly double placed;
+    private double fadeStart = double.PositiveInfinity;
+    internal SprayLifetime(double now) => placed = now;
 
-    private Spray(Media media, Mesh surface, Transform parent, Shader shader)
+    internal float Opacity(double now, float lifetime, bool overflow)
     {
-        Media = media;
-        mesh = surface;
-        material = new Material(shader) { mainTexture = media.Texture };
-        root = new GameObject("Graffiti", typeof(MeshFilter), typeof(MeshRenderer));
-        root.transform.SetParent(parent, false);
-        root.GetComponent<MeshFilter>().sharedMesh = mesh;
-        var renderer = root.GetComponent<MeshRenderer>();
-        renderer.sharedMaterial = material;
-        renderer.shadowCastingMode = ShadowCastingMode.Off;
-        renderer.receiveShadows = false;
+        if (double.IsPositiveInfinity(fadeStart))
+        {
+            if (now >= placed + lifetime) fadeStart = placed + lifetime;
+            else if (overflow) fadeStart = now;
+            else return 1;
+        }
+        return (float)Math.Max(0, 1 - (now - fadeStart) / 5);
     }
 
-    internal static Spray Place(Media media, float range, float size)
+    internal bool Fading => !double.IsPositiveInfinity(fadeStart);
+}
+
+internal sealed class Spray : IDisposable
+{
+    private sealed class Part
+    {
+        internal readonly GameObject Root;
+        internal readonly Mesh Mesh = new Mesh();
+        internal readonly MeshRenderer Renderer;
+        internal Item Item;
+
+        internal Part(Material material)
+        {
+            Mesh.MarkDynamic();
+            Root = new GameObject("Graffiti", typeof(MeshFilter), typeof(MeshRenderer));
+            Root.GetComponent<MeshFilter>().sharedMesh = Mesh;
+            Renderer = Root.GetComponent<MeshRenderer>();
+            Renderer.sharedMaterial = material;
+            Renderer.shadowCastingMode = ShadowCastingMode.Off;
+            Renderer.receiveShadows = false;
+        }
+
+        internal void DestroyPart()
+        {
+            if (Root) Object.Destroy(Root);
+            Object.Destroy(Mesh);
+        }
+    }
+
+    private readonly List<Part> parts = new();
+    private int used;
+    private readonly Material material;
+    internal readonly Media Media;
+    internal bool Alive => Lifetime == null || parts.Exists(p => p.Root);
+    internal SprayLifetime Lifetime { get; private set; }
+    private static readonly RaycastHit[] hits = new RaycastHit[96];
+
+    internal Spray(Media media)
+    {
+        Media = media;
+        var shader = Shader.Find("Sprites/Default") ?? Shader.Find("UI/Default");
+        if (!shader) throw new InvalidOperationException("No tintable transparent shader available");
+        material = new Material(shader) { mainTexture = media.Texture, color = new Color(.46f, .76f, 1f, .57f) };
+    }
+
+    internal void SetPart(Transform parent, List<Vector3> vertices, List<Vector2> uv, List<int> indices)
+    {
+        if (used == parts.Count) parts.Add(new Part(material));
+        var part = parts[used];
+        if (!part.Root)
+        {
+            part.DestroyPart();
+            parts[used] = part = new Part(material);
+        }
+        used++;
+        if (part.Root.transform.parent != parent) part.Root.transform.SetParent(parent, false);
+        var mesh = part.Mesh;
+        mesh.Clear();
+        if (vertices.Count > 65535) mesh.indexFormat = IndexFormat.UInt32;
+        mesh.SetVertices(vertices);
+        mesh.SetUVs(0, uv);
+        mesh.SetTriangles(indices, 0);
+        part.Root.SetActive(true);
+    }
+
+    internal void Confirm(double now)
+    {
+        Lifetime = new SprayLifetime(now);
+        for (int i = used; i < parts.Count; i++) parts[i].DestroyPart();
+        parts.RemoveRange(used, parts.Count - used);
+        foreach (var part in parts) part.Item = part.Root.GetComponentInParent<Item>();
+        material.color = Color.white;
+    }
+
+    internal void UpdateDisplay(float alpha)
+    {
+        foreach (var part in parts)
+            if (part.Root && part.Item)
+                part.Renderer.enabled = !part.Item.holderCharacter && !part.Item.trueHolderCharacter;
+        if (Lifetime.Fading) material.color = new Color(1, 1, 1, alpha);
+    }
+
+    internal bool Aim(float range, float size, MeshSurface surfaces)
     {
         var camera = Camera.main;
-        if (!camera) return null;
-        var ray = camera.ViewportPointToRay(new Vector3(.5f, .5f));
-        if (!Physics.Raycast(ray, out var hit, range, Physics.DefaultRaycastLayers,
-                QueryTriggerInteraction.Ignore) || hit.collider.GetComponentInParent<Character>()) return null;
+        if (!camera) return Hide();
+        var ray = Cursor.lockState == CursorLockMode.Locked
+            ? camera.ViewportPointToRay(new Vector3(.5f, .5f))
+            : camera.ScreenPointToRay(Input.mousePosition);
+        float distance = range;
+        RaycastHit hit = default;
+        int count = Physics.RaycastNonAlloc(ray, hits, range, Physics.AllLayers, QueryTriggerInteraction.Collide);
+        for (int i = 0; i < count; ++i)
+        {
+            if (hits[i].distance > distance) continue;
+            var collider = hits[i].collider;
+            if (MeshSurface.Excluded(collider.transform)) continue;
+            // Invisible interaction zones must not block a visible prop behind them.
+            if (collider.isTrigger && (!(collider is MeshCollider) ||
+                !collider.TryGetComponent<MeshRenderer>(out var renderer) ||
+                !renderer.enabled)) continue;
+            hit = hits[i];
+            distance = hit.distance;
+        }
+        // A box or capsule can stand slightly proud of the actual surface.
+        float visualDistance = hit.collider && hit.collider.gameObject.layer != 20
+            ? Mathf.Min(range, distance + .35f) : distance;
+        bool visual = surfaces.Find(camera, ray, ref visualDistance, out var parent, out var normal);
+        if (visual && visualDistance > distance && hit.collider)
+        {
+            var physical = hit.collider.transform;
+            visual = parent.IsChildOf(physical) || physical.IsChildOf(parent) ||
+                     (physical.parent && physical.parent == parent.parent);
+        }
+        if (!visual)
+        {
+            if (!hit.collider) return Hide();
+            parent = hit.collider.transform;
+            normal = hit.normal;
+        }
 
-        // Sample the hit collider so the edges follow rock faces and stop at gaps.
-        var normal = hit.normal;
+        // Reject the nearest surface instead of shooting through a wall at close range.
+        var point = visual ? ray.GetPoint(visualDistance) : hit.point;
+        if ((point - camera.transform.position).sqrMagnitude < .5f * .5f) return Hide();
+        // Tilt the projector toward the viewer so both sides of a visible corner get UV area.
+        normal = Vector3.Lerp(normal, -ray.direction, .45f).normalized;
         var up = Vector3.ProjectOnPlane(camera.transform.up, normal);
         if (up.sqrMagnitude < .01f) up = Vector3.ProjectOnPlane(Vector3.up, normal);
         up.Normalize();
         var right = Vector3.Cross(normal, up).normalized;
-        float ratio = (float)media.Texture.width / media.Texture.height;
+        float ratio = (float)Media.Texture.width / Media.Texture.height;
         float width = size * Mathf.Min(1, ratio), height = size * Mathf.Min(1, 1 / ratio);
-        const int steps = 20, row = steps + 1;
-        var vertices = new Vector3[row * row];
-        var uv = new Vector2[vertices.Length];
-        var valid = new bool[vertices.Length];
-        var indices = new List<int>(steps * steps * 6);
-        var parent = hit.collider.transform;
-        float depth = size * .2f;
-        for (int y = 0; y <= steps; y++)
-        for (int x = 0; x <= steps; x++)
-        {
-            int i = y * row + x;
-            uv[i] = new Vector2((float)x / steps, (float)y / steps);
-            Vector3 origin = hit.point + normal * depth +
-                right * ((uv[i].x - .5f) * width) + up * ((uv[i].y - .5f) * height);
-            if (!hit.collider.Raycast(new Ray(origin, -normal), out var sample, 2 * depth) ||
-                Vector3.Dot(sample.normal, normal) < .5f) continue;
-            valid[i] = true;
-            vertices[i] = parent.InverseTransformPoint(sample.point + sample.normal * .006f);
-        }
+        used = 0;
+        bool projected = surfaces.Project(this, camera, parent, visual ? null : hit.collider,
+            point, right, up, normal, width, height);
+        HideUnused();
+        return projected;
+    }
 
-        void Triangle(int a, int b, int c)
-        {
-            if (!valid[a] || !valid[b] || !valid[c]) return;
-            indices.Add(a); indices.Add(c); indices.Add(b);
-        }
-        for (int y = 0; y < steps; y++)
-        for (int x = 0; x < steps; x++)
-        {
-            int i = y * row + x;
-            Triangle(i, i + 1, i + row);
-            Triangle(i + row, i + 1, i + row + 1);
-        }
-        if (indices.Count == 0) return null;
-        var shader = Shader.Find("Sprites/Default") ?? Shader.Find("Unlit/Transparent") ?? Shader.Find("UI/Default");
-        if (!shader) throw new InvalidOperationException("No transparent shader available");
-        var mesh = new Mesh { vertices = vertices, uv = uv, triangles = indices.ToArray() };
-        mesh.RecalculateBounds();
-        return new Spray(media, mesh, parent, shader);
+    private void HideUnused()
+    {
+        for (int i = used; i < parts.Count; i++)
+            if (parts[i].Root) parts[i].Root.SetActive(false);
+    }
+
+    private bool Hide()
+    {
+        used = 0;
+        HideUnused();
+        return false;
     }
 
     public void Dispose()
     {
-        if (root) Object.Destroy(root);
-        Object.Destroy(mesh);
+        foreach (var part in parts) part.DestroyPart();
         Object.Destroy(material);
     }
 }

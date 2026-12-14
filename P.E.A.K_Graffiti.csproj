@@ -7,10 +7,10 @@
     <AssemblyName>ruangfafa.peakgraffiti</AssemblyName>
     <AssemblyTitle>P.E.A.K_Graffiti</AssemblyTitle>
     <RootNamespace>PeakGraffiti</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <IsThunderstorePackable>true</IsThunderstorePackable>
-    <ThunderstoreName>PEAK_Graffiti_CN</ThunderstoreName>
-    <ThunderstoreDescription>长按 G 打开 PEAK 原版轮盘，预览自定义 PNG、APNG、GIF 和 MP4 素材并喷涂到场景表面。仅本地可见。</ThunderstoreDescription>
+    <ThunderstoreName>PEAK_Graffiti</ThunderstoreName>
+    <ThunderstoreDescription>长按 G（可自定义） 打开 PEAK 原版轮盘，预览自定义 PNG、APNG、GIF 和 MP4 素材并喷涂到场景表面。Hold G (customizable keybind) to open PEAK’s vanilla radial menu, preview custom PNG, APNG, GIF, and MP4 assets, and spray them onto in-game surfaces. 喷漆 喷涂 贴纸 贴图 自定义</ThunderstoreDescription>
     <ThunderstoreCommunities>peak</ThunderstoreCommunities>
     <ThunderstoreCategories>mods</ThunderstoreCategories>
     <PEAKGameRootDir Condition="'$(PEAKGameRootDir)'==''">D:\SteamLibrary\steamapps\common\PEAK</PEAKGameRootDir>

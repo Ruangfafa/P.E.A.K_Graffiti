@@ -12,7 +12,7 @@ using Object = UnityEngine.Object;
 
 namespace PeakGraffiti;
 
-[BepInPlugin(Id, "P.E.A.K_Graffiti", "0.1.0")]
+[BepInPlugin(Id, "P.E.A.K_Graffiti", "0.1.1")]
 [HarmonyPatch]
 public sealed class Plugin : BaseUnityPlugin
 {
@@ -22,6 +22,15 @@ public sealed class Plugin : BaseUnityPlugin
     private readonly Harmony harmony = new Harmony(Id);
     private ConfigEntry<KeyCode> key;
     private ConfigEntry<float> hold, size, range;
+    private ConfigEntry<int> maxSprays;
+    private ConfigEntry<float> lifetime;
+    private Media selection;
+    private Spray preview;
+    private MeshSurface surfaces;
+    private Character painter;
+    private float previewSize;
+    private int selectedFrame;
+    private bool consumeClick;
     private string folder;
     private float pressed;
     private bool waiting;
@@ -41,6 +50,7 @@ public sealed class Plugin : BaseUnityPlugin
     private void Awake()
     {
         instance = this;
+        surfaces = new MeshSurface(message => Logger.LogWarning(message));
         key = Config.Bind("Input", "Key", KeyCode.G, "长按打开喷漆轮盘");
         hold = Config.Bind("Input", "HoldSeconds", .25f,
             new ConfigDescription("长按时长（秒）", new AcceptableValueRange<float>(0, 2)));
@@ -48,6 +58,8 @@ public sealed class Plugin : BaseUnityPlugin
             new ConfigDescription("喷漆长边（米）", new AcceptableValueRange<float>(.1f, 4)));
         range = Config.Bind("Spray", "Distance", 6f,
             new ConfigDescription("最远距离（米）", new AcceptableValueRange<float>(1, 20)));
+        maxSprays = Config.Bind("Spray", "MaxSprays", 12, "同时保留的贴纸数量，至少 1 张。超出的旧贴纸在 5 秒内淡出。");
+        lifetime = Config.Bind("Spray", "LifetimeSeconds", 60f, "确认后保留的秒数，至少 1 秒。到期后再用 5 秒淡出。");
         folder = Path.Combine(Paths.ConfigPath, "P.E.A.K_Graffiti");
         Directory.CreateDirectory(folder);
         plus = new Texture2D(96, 96, TextureFormat.RGBA32, false);
@@ -55,7 +67,12 @@ public sealed class Plugin : BaseUnityPlugin
         for (int x = 0; x < 96; x++)
         {
             float a = Mathf.Abs(x - 47.5f), b = Mathf.Abs(y - 47.5f);
-            plus.SetPixel(x, y, Mathf.Min(a,b) < 6 && Mathf.Max(a,b) < 34 ? Color.white : Color.clear);
+            // Two rounded strokes in a thin circular outline, with antialiased edges.
+            float tip = Mathf.Max(0, Mathf.Max(a, b) - 16);
+            float stroke = Mathf.Sqrt(tip * tip + Mathf.Min(a, b) * Mathf.Min(a, b));
+            float ring = Mathf.Abs(Mathf.Sqrt(a * a + b * b) - 36);
+            float alpha = Mathf.Max(Mathf.Clamp01(4 - stroke), .82f * Mathf.Clamp01(2.4f - ring));
+            plus.SetPixel(x, y, new Color(.88f, .96f, 1, alpha));
         }
         plus.Apply(false, true);
         harmony.PatchAll(typeof(Plugin));
@@ -81,6 +98,11 @@ public sealed class Plugin : BaseUnityPlugin
         var local = Character.localCharacter;
         bool allowed = Application.isFocused && !gui.windowBlockingInput && !local.data.dead &&
                        !local.data.isClimbing && !local.refs.stats.won;
+        if (selection != null)
+        {
+            if (!allowed || painter != local || gui.wheelActive) CancelPreview();
+            return true;
+        }
         if (wheel)
         {
             if (!allowed || owner != local || !wheel.gameObject.activeInHierarchy ||
@@ -102,17 +124,10 @@ public sealed class Plugin : BaseUnityPlugin
                 }
                 else if (selected != null)
                 {
-                    if (!selected.Texture) Notify(selected.Failed ? "Cannot load file" : "Loading...");
-                    else
-                    {
-                        var spray = Spray.Place(selected, range.Value, size.Value);
-                        if (spray == null) Notify("Aim at a closer surface");
-                        else
-                        {
-                            sprays.Add(spray);
-                            if (sprays.Count > 12) { sprays[0].Dispose(); sprays.RemoveAt(0); }
-                        }
-                    }
+                    selection = selected;
+                    painter = local;
+                    previewSize = size.Value;
+                    selectedFrame = Time.frameCount;
                 }
             }
             return false;
@@ -198,7 +213,7 @@ public sealed class Plugin : BaseUnityPlugin
     {
         var icon = icons[i];
         float aspect = (float)texture.width / texture.height;
-        var extent = new Vector2(Mathf.Min(1, aspect), Mathf.Min(1, 1 / aspect)) * .5f;
+        var extent = new Vector2(Mathf.Min(1, aspect), Mathf.Min(1, 1 / aspect)) * (i == 7 ? .27f : .5f);
         var center = Vector2.one * .5f;
         icon.rectTransform.anchorMin = center - extent;
         icon.rectTransform.anchorMax = center + extent;
@@ -250,14 +265,87 @@ public sealed class Plugin : BaseUnityPlugin
         Array.Clear(slots, 0, slots.Length);
     }
 
+    [HarmonyPostfix, HarmonyPatch(typeof(CharacterInput), "Sample")]
+    private static void ReserveMouse(CharacterInput __instance)
+    {
+        if (!instance || (instance.selection == null && !instance.consumeClick) ||
+            !Character.localCharacter || Character.localCharacter.input != __instance) return;
+        __instance.usePrimaryWasPressed = __instance.usePrimaryIsPressed = __instance.usePrimaryWasReleased = false;
+        __instance.useSecondaryWasPressed = __instance.useSecondaryIsPressed = __instance.useSecondaryWasReleased = false;
+        if (instance.selection == null) return;
+        __instance.scrollInput = 0;
+        __instance.scrollForwardWasPressed = __instance.scrollBackwardWasPressed = false;
+        __instance.scrollForwardIsPressed = __instance.scrollBackwardIsPressed = false;
+        __instance.selectSlotForwardWasPressed = __instance.selectSlotBackwardWasPressed = false;
+    }
+
+    private void CancelPreview()
+    {
+        surfaces?.Reset();
+        if (selection != null) consumeClick = Input.GetMouseButton(0) || Input.GetMouseButton(1);
+        preview?.Dispose();
+        preview = null;
+        selection = null;
+        painter = null;
+    }
+
+    private void UpdatePreview(double now)
+    {
+        if (!painter || painter != Character.localCharacter || !Application.isFocused ||
+            !GUIManager.instance || GUIManager.instance.wheelActive ||
+            Input.GetMouseButtonDown(1) || Input.GetKeyDown(KeyCode.Escape))
+        {
+            CancelPreview();
+            return;
+        }
+        if (selection.Failed)
+        {
+            Notify("Cannot load file");
+            CancelPreview();
+            return;
+        }
+        if (selectedFrame == Time.frameCount || !selection.Texture) return;
+        if (preview != null && !preview.Alive) { preview.Dispose(); preview = null; }
+        preview ??= new Spray(selection);
+        float scroll = Input.mouseScrollDelta.y;
+        if (scroll != 0) previewSize = Mathf.Clamp(previewSize * Mathf.Pow(1.12f, scroll), .1f, 4);
+        bool valid = preview.Aim(range.Value, previewSize, surfaces);
+        if (!Input.GetMouseButtonDown(0)) return;
+        if (!valid) { Notify("Aim at a surface in range"); return; }
+        preview.Confirm(now);
+        sprays.Add(preview);
+        preview = null;
+        CancelPreview();
+    }
+
     private void LateUpdate()
     {
         if (!ReferenceEquals(owner, null) &&
             (!owner || !wheel || owner != Character.localCharacter || !Application.isFocused)) Close();
         keep.Clear();
+        double now = Time.unscaledTimeAsDouble;
+        if (consumeClick && !Input.GetMouseButton(0) && !Input.GetMouseButton(1)) consumeClick = false;
+        if (selection != null)
+        {
+            try { UpdatePreview(now); }
+            catch (Exception e) { Logger.LogError(e); CancelPreview(); }
+            if (selection != null) keep.Add(selection);
+        }
+        int remaining = Math.Max(1, maxSprays.Value);
         for (int i = sprays.Count - 1; i >= 0; i--)
-            if (!sprays[i].Alive) { sprays[i].Dispose(); sprays.RemoveAt(i); }
-            else keep.Add(sprays[i].Media);
+        {
+            var spray = sprays[i];
+            float alpha = spray.Lifetime.Opacity(now, Math.Max(1, lifetime.Value), remaining == 0);
+            if (!spray.Alive || alpha <= 0)
+            {
+                spray.Dispose();
+                sprays.RemoveAt(i);
+                continue;
+            }
+            spray.UpdateDisplay(alpha);
+            if (!spray.Lifetime.Fading) remaining--;
+            keep.Add(spray.Media);
+        }
         for (int i = cache.Count - 1; i >= 0; i--)
         {
             var media = cache[i];
@@ -294,7 +382,12 @@ public sealed class Plugin : BaseUnityPlugin
             GUI.Box(new Rect(Screen.width / 2 - 115, Screen.height * .65f, 230, 30), hint);
     }
 
-    private void OnDisable() => Close();
+    private void OnDisable()
+    {
+        CancelPreview();
+        consumeClick = false;
+        Close();
+    }
 
     private void OnDestroy()
     {
