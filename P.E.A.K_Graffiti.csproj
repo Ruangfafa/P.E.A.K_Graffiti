@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="Config.Build.user.props" Condition="Exists('Config.Build.user.props')" />
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>ruangfafa.peakgraffiti</AssemblyName>
+    <AssemblyTitle>P.E.A.K_Graffiti</AssemblyTitle>
+    <RootNamespace>PeakGraffiti</RootNamespace>
+    <Version>0.1.0</Version>
+    <IsThunderstorePackable>true</IsThunderstorePackable>
+    <ThunderstoreName>PEAK_Graffiti_CN</ThunderstoreName>
+    <ThunderstoreDescription>长按 G 打开 PEAK 原版轮盘，预览自定义 PNG、APNG、GIF 和 MP4 素材并喷涂到场景表面。仅本地可见。</ThunderstoreDescription>
+    <ThunderstoreCommunities>peak</ThunderstoreCommunities>
+    <ThunderstoreCategories>mods</ThunderstoreCategories>
+    <PEAKGameRootDir Condition="'$(PEAKGameRootDir)'==''">D:\SteamLibrary\steamapps\common\PEAK</PEAKGameRootDir>
+    <PEAKBepInExDir Condition="'$(PEAKBepInExDir)'==''">$(APPDATA)\Thunderstore Mod Manager\DataFolder\PEAK\profiles\project4\BepInEx</PEAKBepInExDir>
+    <Managed>$(PEAKGameRootDir)\PEAK_Data\Managed</Managed>
+    <DeployModFiles Condition="'$(DeployModFiles)'==''">true</DeployModFiles>
+  </PropertyGroup>
+  <ItemGroup>
+    <ModFile Include="$(TargetPath)" Destination="plugins/" />
+    <ThunderstorePackageFile Include="README.md;icon.png;CHANGELOG.md" />
+    <ThunderstoreDependency Include="BepInEx-BepInExPack_PEAK" Version="5.4.75301" />
+    <Reference Include="$(PEAKBepInExDir)\core\BepInEx.dll;$(PEAKBepInExDir)\core\0Harmony.dll" Private="false" />
+    <Reference Include="$(Managed)\mscorlib.dll;$(Managed)\System.dll;$(Managed)\System.Core.dll;$(Managed)\netstandard.dll;$(Managed)\Assembly-CSharp.dll;$(Managed)\UnityEngine*.dll;$(Managed)\Unity.TextMeshPro.dll;$(Managed)\PhotonUnityNetworking.dll;$(Managed)\Zorro.Core.Runtime.dll;$(Managed)\System.Drawing.dll" Private="false" />
+  </ItemGroup>
+  <Target Name="DeployFiles" AfterTargets="Build" Condition="'$(DeployModFiles)'=='true'">
+    <MakeDir Directories="$(PEAKBepInExDir)\config\P.E.A.K_Graffiti" />
+    <Copy SourceFiles="@(ModFile)" DestinationFolder="$(PEAKBepInExDir)\%(Destination)" />
+    <Message Importance="high" Text="Installed $(TargetFileName) in $(PEAKBepInExDir)\plugins" />
+  </Target>
+</Project>
