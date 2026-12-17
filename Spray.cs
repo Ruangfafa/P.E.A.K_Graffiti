@@ -25,6 +25,7 @@ internal sealed class SprayLifetime
     }
 
     internal bool Fading => !double.IsPositiveInfinity(fadeStart);
+    internal void Fade(double now) => fadeStart = Math.Min(fadeStart, now);
 }
 
 internal sealed class Spray : IDisposable
@@ -43,6 +44,7 @@ internal sealed class Spray : IDisposable
             Root.GetComponent<MeshFilter>().sharedMesh = Mesh;
             Renderer = Root.GetComponent<MeshRenderer>();
             Renderer.sharedMaterial = material;
+            Renderer.sortingOrder = short.MaxValue;
             Renderer.shadowCastingMode = ShadowCastingMode.Off;
             Renderer.receiveShadows = false;
         }
@@ -60,6 +62,11 @@ internal sealed class Spray : IDisposable
     internal readonly Media Media;
     internal bool Alive => Lifetime == null || parts.Exists(p => p.Root);
     internal SprayLifetime Lifetime { get; private set; }
+    internal Placement Placement;
+    internal int Actor, Sequence, Timestamp;
+    internal float Duration;
+    internal bool Remote;
+    private int order = int.MinValue;
     private static readonly RaycastHit[] hits = new RaycastHit[96];
 
     internal Spray(Media media)
@@ -68,6 +75,7 @@ internal sealed class Spray : IDisposable
         var shader = Shader.Find("Sprites/Default") ?? Shader.Find("UI/Default");
         if (!shader) throw new InvalidOperationException("No tintable transparent shader available");
         material = new Material(shader) { mainTexture = media.Texture, color = new Color(.46f, .76f, 1f, .57f) };
+        material.renderQueue = 3000;
     }
 
     internal void SetPart(Transform parent, List<Vector3> vertices, List<Vector2> uv, List<int> indices)
@@ -99,12 +107,25 @@ internal sealed class Spray : IDisposable
         material.color = Color.white;
     }
 
-    internal void UpdateDisplay(float alpha)
+    internal void UpdateDisplay(float alpha, int rank)
     {
         foreach (var part in parts)
-            if (part.Root && part.Item)
-                part.Renderer.enabled = !part.Item.holderCharacter && !part.Item.trueHolderCharacter;
+        {
+            if (!part.Root) continue;
+            if (rank != order) part.Renderer.sortingOrder = Math.Min(rank + 1, short.MaxValue - 1);
+            if (part.Item) part.Renderer.enabled = !part.Item.holderCharacter && !part.Item.trueHolderCharacter;
+        }
+        order = rank;
+        if (Remote && Media.Texture && material.mainTexture != Media.Texture) material.mainTexture = Media.Texture;
         if (Lifetime.Fading) material.color = new Color(1, 1, 1, alpha);
+    }
+
+    internal bool Restore(Placement pose, MeshSurface surfaces)
+    {
+        pose.Resolve(out var point, out var up, out var normal);
+        surfaces.Refresh(point);
+        return surfaces.Project(this, null, null, null, point, Vector3.Cross(normal, up).normalized,
+            up, normal, pose.Width, pose.Height);
     }
 
     internal bool Aim(float range, float size, MeshSurface surfaces)
@@ -160,6 +181,7 @@ internal sealed class Spray : IDisposable
         used = 0;
         bool projected = surfaces.Project(this, camera, parent, visual ? null : hit.collider,
             point, right, up, normal, width, height);
+        if (projected) Placement = new Placement(point, up, normal, width, height, parent);
         HideUnused();
         return projected;
     }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Drawing.Drawing2D;
@@ -15,17 +16,23 @@ internal sealed class Frames
     internal readonly int Width, Height;
     internal readonly List<byte[]> Pixels = new List<byte[]>();
     internal readonly List<double> Ends = new List<double>();
-    private readonly double scale;
+    private readonly Action<Frames, byte[], double> emit;
+    private readonly ConcurrentQueue<byte[]> reuse;
+    internal int Count { get; private set; }
+    internal readonly int Expected;
 
-    private Frames(int width, int height, int count)
+    private Frames(int width, int height, int count, Action<Frames, byte[], double> emit,
+        ConcurrentQueue<byte[]> reuse, int textureSize)
     {
-        if (width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
-            (long)width * height > 16777216 || count < 1 || count > 600)
+        if (width <= 0 || height <= 0 || count < 1)
             throw new InvalidDataException("Unsupported image dimensions or frame count");
-        scale = Math.Min(1, Math.Min(1024d / Math.Max(width, height),
-            Math.Sqrt(8388608d / width / height / count)));
-        Width = Math.Max(1, (int)(width * scale));
-        Height = Math.Max(1, (int)(height * scale));
+        if (width > textureSize || height > textureSize)
+            throw new InvalidDataException("Image exceeds GPU texture dimensions");
+        this.reuse = reuse;
+        Width = width;
+        Height = height;
+        Expected = count;
+        this.emit = emit;
     }
 
     private void Add(Bitmap canvas, double duration)
@@ -34,29 +41,35 @@ internal sealed class Frames
         var data = canvas.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
-            var bytes = new byte[Width * Height * 4];
+            int length = checked(Width * Height * 4);
+            if (reuse == null || !reuse.TryDequeue(out var bytes) || bytes.Length != length)
+                bytes = new byte[length];
             for (int y = 0; y < Height; ++y)
                 Marshal.Copy(data.Scan0 + y * data.Stride, bytes, (Height - 1 - y) * Width * 4, Width * 4);
+            Count++;
+            if (emit != null) { emit(this, bytes, Math.Max(.01, duration)); return; }
             Pixels.Add(bytes);
             Ends.Add((Ends.Count == 0 ? 0 : Ends[Ends.Count - 1]) + Math.Max(.01, duration));
         }
         finally { canvas.UnlockBits(data); }
     }
 
-    internal static Frames Read(string file)
+    internal static Frames Read(string file) => Decode(file, null);
+
+    internal static Frames Decode(string file, Action<Frames, byte[], double> emit,
+        ConcurrentQueue<byte[]> reuse = null, int textureSize = int.MaxValue)
     {
-        using var stream = File.OpenRead(file);
-        if (stream.Length > 64 * 1024 * 1024) throw new InvalidDataException("Image exceeds 64 MiB");
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         if (!file.EndsWith(".gif", StringComparison.OrdinalIgnoreCase))
         {
-            var animated = ReadApng(stream);
+            var animated = ReadApng(stream, emit, reuse, textureSize);
             if (animated != null) return animated;
             stream.Position = 0;
         }
         using var image = Image.FromStream(stream);
         bool gif = image.RawFormat.Guid == ImageFormat.Gif.Guid;
         int count = gif ? image.GetFrameCount(FrameDimension.Time) : 1;
-        var output = new Frames(image.Width, image.Height, count);
+        var output = new Frames(image.Width, image.Height, count, emit, reuse, textureSize);
         byte[] delays = count > 1 && Array.IndexOf(image.PropertyIdList, 0x5100) >= 0
             ? image.GetPropertyItem(0x5100).Value : Array.Empty<byte>();
         using var canvas = new Bitmap(output.Width, output.Height);
@@ -101,7 +114,8 @@ internal sealed class Frames
     }
 
     // Rebuild each APNG subframe as an ordinary PNG for the platform decoder.
-    private static Frames ReadApng(Stream stream)
+    private static Frames ReadApng(Stream stream, Action<Frames, byte[], double> emit,
+        ConcurrentQueue<byte[]> reuse, int textureSize)
     {
         using var reader = new BinaryReader(stream, Encoding.ASCII, true);
         foreach (byte b in Signature) if (reader.ReadByte() != b) throw new InvalidDataException();
@@ -115,15 +129,12 @@ internal sealed class Frames
         void Finish()
         {
             if (control == null) return;
-            if (output.Pixels.Count >= count) throw new InvalidDataException();
+            if (output.Count >= count) throw new InvalidDataException();
             Chunk(frame, "IEND", Array.Empty<byte>());
             frame.Position = 0;
             using var image = Image.FromStream(frame);
             int x = Int(control, 12), y = Int(control, 16);
-            Rectangle Target(int left, int top, int right, int bottom) =>
-                Rectangle.FromLTRB((int)(left * output.scale), (int)(top * output.scale),
-                    (int)(right * output.scale), (int)(bottom * output.scale));
-            var rect = Target(x, y, x + image.Width, y + image.Height);
+            var rect = new Rectangle(x, y, image.Width, image.Height);
             using var previous = control[24] == 2 ? (Bitmap)canvas.Clone() : null;
             using (var g = Graphics.FromImage(canvas))
             {
@@ -155,7 +166,7 @@ internal sealed class Frames
                     case "acTL":
                         if (output != null) throw new InvalidDataException();
                         count = Int(data, 0);
-                        output = new Frames(Int(header, 0), Int(header, 4), count);
+                        output = new Frames(Int(header, 0), Int(header, 4), count, emit, reuse, textureSize);
                         canvas = new Bitmap(output.Width, output.Height);
                         break;
                     case "fcTL":
@@ -178,7 +189,7 @@ internal sealed class Frames
                     case "fdAT": Chunk(frame, "IDAT", data, 4); break;
                     case "IEND":
                         Finish();
-                        if (output == null || output.Pixels.Count != count) throw new InvalidDataException();
+                        if (output == null || output.Count != count) throw new InvalidDataException();
                         return output;
                 }
             }

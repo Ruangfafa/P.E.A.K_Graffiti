@@ -128,11 +128,11 @@ internal sealed partial class MeshSurface
         if (cache.Count > 96) cache.Clear();
     }
 
-    internal bool Find(Camera camera, Ray ray, ref float distance, out Transform parent, out Vector3 normal)
+    internal void Refresh(Vector3 position)
     {
-        if (Time.unscaledTime >= refresh || (center - ray.origin).sqrMagnitude > 9)
+        if (Time.unscaledTime >= refresh || (center - position).sqrMagnitude > 9)
         {
-            center = ray.origin;
+            center = position;
             refresh = Time.unscaledTime + 2;
             nearby.Clear();
             foreach (var r in Object.FindObjectsByType<MeshRenderer>(FindObjectsSortMode.None))
@@ -143,6 +143,11 @@ internal sealed partial class MeshSurface
                 nearby.Add(r);
             }
         }
+    }
+
+    internal bool Find(Camera camera, Ray ray, ref float distance, out Transform parent, out Vector3 normal)
+    {
+        Refresh(ray.origin);
         parent = null;
         normal = Vector3.zero;
         foreach (var r in nearby)
@@ -158,8 +163,8 @@ internal sealed partial class MeshSurface
 
     private Geometry GetGeometry(Camera camera, MeshRenderer r)
     {
-        if (!r.enabled || !r.isVisible || !r.gameObject.activeInHierarchy ||
-            (camera.cullingMask & (1 << r.gameObject.layer)) == 0 ||
+        if (!r.enabled || !r.gameObject.activeInHierarchy ||
+            (camera && (!r.isVisible || (camera.cullingMask & (1 << r.gameObject.layer)) == 0)) ||
             !r.TryGetComponent<MeshFilter>(out var filter) || Excluded(r.transform)) return null;
         var mesh = filter.sharedMesh;
         if (!mesh || mesh.vertexCount > 100000 || mesh.vertexCount < 3) return null;

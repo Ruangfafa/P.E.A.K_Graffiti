@@ -45,7 +45,7 @@ internal sealed partial class MeshSurface
 
         // Add the center surface first so it wins coplanar ties.
         if (physical) AddCollider(physical);
-        else if (primary.TryGetComponent<MeshRenderer>(out var main)) AddRenderer(camera, main);
+        else if (primary && primary.TryGetComponent<MeshRenderer>(out var main)) AddRenderer(camera, main);
         foreach (var r in nearby)
         {
             if (!r || r.transform == primary || r.bounds.SqrDistance(origin) > radiusSq) continue;
@@ -53,11 +53,12 @@ internal sealed partial class MeshSurface
         }
 
         int count = Physics.OverlapBoxNonAlloc(origin, extent, overlaps, Quaternion.LookRotation(-normal, up),
-            Physics.AllLayers, QueryTriggerInteraction.Ignore);
+            Physics.AllLayers, QueryTriggerInteraction.Collide);
         for (int i = 0; i < count; i++)
         {
             var c = overlaps[i];
             if (!c || c == physical || Excluded(c.transform) || targets.Contains(c.transform)) continue;
+            if (c.isTrigger && (!(c is MeshCollider) || !c.TryGetComponent<MeshRenderer>(out _))) continue;
             // Simplified interaction colliders must not cover the detailed mesh of a prop.
             if (c.gameObject.layer != 20 && !(c is TerrainCollider) && !(c is MeshCollider) &&
                 !c.TryGetComponent<MeshRenderer>(out _)) continue;

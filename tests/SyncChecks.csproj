@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PEAKGameRootDir Condition="'$(PEAKGameRootDir)'==''">D:\SteamLibrary\steamapps\common\PEAK</PEAKGameRootDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../StickerSync.cs;../StickerTransfer.cs;../Placement.cs" />
+    <Reference Include="$(PEAKGameRootDir)\PEAK_Data\Managed\Photon3Unity3D.dll" Aliases="PhotonWire" />
+  </ItemGroup>
+</Project>

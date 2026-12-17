@@ -4,21 +4,24 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using BepInEx;
+using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using HarmonyLib;
+using PeakGraffiti.UI;
 using UnityEngine;
 using UnityEngine.UI;
 using Object = UnityEngine.Object;
 
 namespace PeakGraffiti;
 
-[BepInPlugin(Id, "P.E.A.K_Graffiti", "0.1.1")]
+[BepInPlugin(Id, "P.E.A.K_Graffiti", "1.0.0")]
 [HarmonyPatch]
 public sealed class Plugin : BaseUnityPlugin
 {
     private const string Id = "ruangfafa.peakgraffiti";
     private static readonly FieldInfo Page = AccessTools.Field(typeof(EmoteWheel), "page");
     private static Plugin instance;
+    private BaseUnityPlugin menuWithWatermark;
     private readonly Harmony harmony = new Harmony(Id);
     private ConfigEntry<KeyCode> key;
     private ConfigEntry<float> hold, size, range;
@@ -27,6 +30,7 @@ public sealed class Plugin : BaseUnityPlugin
     private Media selection;
     private Spray preview;
     private MeshSurface surfaces;
+    private StickerSync sync;
     private Character painter;
     private float previewSize;
     private int selectedFrame;
@@ -51,6 +55,7 @@ public sealed class Plugin : BaseUnityPlugin
     {
         instance = this;
         surfaces = new MeshSurface(message => Logger.LogWarning(message));
+        sync = new StickerSync(sprays, transform, message => Logger.LogWarning(message));
         key = Config.Bind("Input", "Key", KeyCode.G, "长按打开喷漆轮盘");
         hold = Config.Bind("Input", "HoldSeconds", .25f,
             new ConfigDescription("长按时长（秒）", new AcceptableValueRange<float>(0, 2)));
@@ -76,6 +81,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
         plus.Apply(false, true);
         harmony.PatchAll(typeof(Plugin));
+        StaminaWatermark.SetEnabled(true);
         Logger.LogInfo("Graffiti folder: " + folder);
     }
 
@@ -313,7 +319,7 @@ public sealed class Plugin : BaseUnityPlugin
         if (!Input.GetMouseButtonDown(0)) return;
         if (!valid) { Notify("Aim at a surface in range"); return; }
         preview.Confirm(now);
-        sprays.Add(preview);
+        sync.Commit(preview, Math.Max(1, lifetime.Value));
         preview = null;
         CancelPreview();
     }
@@ -324,6 +330,7 @@ public sealed class Plugin : BaseUnityPlugin
             (!owner || !wheel || owner != Character.localCharacter || !Application.isFocused)) Close();
         keep.Clear();
         double now = Time.unscaledTimeAsDouble;
+        sync.Tick(now);
         if (consumeClick && !Input.GetMouseButton(0) && !Input.GetMouseButton(1)) consumeClick = false;
         if (selection != null)
         {
@@ -335,16 +342,21 @@ public sealed class Plugin : BaseUnityPlugin
         for (int i = sprays.Count - 1; i >= 0; i--)
         {
             var spray = sprays[i];
-            float alpha = spray.Lifetime.Opacity(now, Math.Max(1, lifetime.Value), remaining == 0);
+            bool wasFading = spray.Lifetime.Fading;
+            float alpha = spray.Lifetime.Opacity(now, spray.Duration, !spray.Remote && remaining == 0);
+            if (!spray.Remote && !wasFading && spray.Lifetime.Fading) sync.Fade(spray);
             if (!spray.Alive || alpha <= 0)
             {
                 spray.Dispose();
                 sprays.RemoveAt(i);
                 continue;
             }
-            spray.UpdateDisplay(alpha);
-            if (!spray.Lifetime.Fading) remaining--;
-            keep.Add(spray.Media);
+            spray.UpdateDisplay(alpha, i);
+            if (!spray.Remote)
+            {
+                if (!spray.Lifetime.Fading) remaining--;
+                keep.Add(spray.Media);
+            }
         }
         for (int i = cache.Count - 1; i >= 0; i--)
         {
@@ -376,14 +388,27 @@ public sealed class Plugin : BaseUnityPlugin
         hintUntil = Time.unscaledTime + 2;
     }
 
+    private void Start()
+    {
+        // Check after BepInEx has loaded all plugins. Older MENU releases may lack the watermark.
+        if (Chainloader.PluginInfos.TryGetValue("ruangfafa.peakmenu", out var menu) && menu.Instance &&
+            menu.Instance.GetType().Assembly.GetType("P.E.A.K_MENU.UI.StaminaWatermark") != null)
+            menuWithWatermark = menu.Instance;
+    }
+
+    private void OnEnable() => StaminaWatermark.SetEnabled(true);
+
     private void OnGUI()
     {
+        if (!menuWithWatermark || !menuWithWatermark.isActiveAndEnabled)
+            StaminaWatermark.Draw();
         if (Time.unscaledTime < hintUntil)
             GUI.Box(new Rect(Screen.width / 2 - 115, Screen.height * .65f, 230, 30), hint);
     }
 
     private void OnDisable()
     {
+        StaminaWatermark.SetEnabled(false);
         CancelPreview();
         consumeClick = false;
         Close();
@@ -391,8 +416,9 @@ public sealed class Plugin : BaseUnityPlugin
 
     private void OnDestroy()
     {
+        StaminaWatermark.DisposeAll();
         harmony.UnpatchSelf();
-        foreach (var spray in sprays) spray.Dispose();
+        sync?.Dispose();
         foreach (var media in cache) media.Dispose();
         foreach (var icon in icons) if (icon) Object.Destroy(icon.gameObject);
         Object.Destroy(plus);
